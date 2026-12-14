@@ -1,17 +1,68 @@
 name: Publish Plugin
 
+# Releases are started by hand from master with the version in
+# gradle.properties. The release targets the commit this run builds, so
+# publishing it creates the tag there, and the prod environment (master only)
+# guarantees every release is a commit on master.
 on:
-  push:
-    tags:
-      - '\d+\.\d+\.\d+'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, e.g. v2.0.8; must match pluginVersion in gradle.properties"
+        type: string
+        required: true
+      sha:
+        description: "Commit to release, the head of master; the run fails if master has moved since"
+        type: string
+        required: true
 
-permissions:
-  contents: write
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the version
+        env:
+          VERSION: ${{ inputs.version }}
+          SHA: ${{ inputs.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/master" ]; then
+            echo "::error::Releases run on master, not $GITHUB_REF"; exit 1
+          fi
+          if [ "$SHA" != "$GITHUB_SHA" ]; then
+            echo "::error::master moved from $SHA to $GITHUB_SHA. Dispatch the release again."; exit 1
+          fi
+          if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::$VERSION is not vX.Y.Z"; exit 1
+          fi
+          PLUGIN_VERSION=$(sed -n 's/^pluginVersion *= *//p' gradle.properties)
+          if [ "$VERSION" != "v$PLUGIN_VERSION" ]; then
+            echo "::error::$VERSION doesn't match gradle.properties ($PLUGIN_VERSION)"; exit 1
+          fi
+          # Only a 404 means the tag is free; any other error stops the release.
+          if out=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$VERSION" 2>&1); then
+            echo "::error::$VERSION already exists"; exit 1
+          elif ! grep -q "HTTP 404" <<<"$out"; then
+            echo "::error::Couldn't check whether $VERSION exists: $out"; exit 1
+          fi
+
   build:
     name: Build Plugin
     runs-on: ubuntu-latest
+    needs: version
+    environment: prod
+    permissions:
+      contents: read
     steps:
       - name: Checkout project sources
         uses: actions/checkout@v4
@@ -46,6 +97,9 @@ jobs:
     name: Create GitHub Release
     runs-on: ubuntu-latest
     needs: build
+    environment: prod
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -54,10 +108,11 @@ jobs:
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
         run: |
-          TAG="${{ github.ref_name }}"
-          gh release create "v${TAG}" \
-            --repo "${{ github.repository }}" \
-            --title "v${TAG}" \
+          gh release create "$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$VERSION" \
+            --target "$GITHUB_SHA" \
             --generate-notes \
             artifacts/plugin/*.zip
